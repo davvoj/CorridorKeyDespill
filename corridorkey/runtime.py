@@ -161,8 +161,13 @@ _VRAM_PEAK_GB = {
         (8.36, (3.25, 3.92, 5.28, 8.38, 20.78, 39.66, 64.65)),
     )),
 }
-_VRAM_MARGIN_SCALE = 1.1
-_VRAM_MARGIN_GB = 0.3
+# corridorkey_respill: upstream's margin was 1.1 x + 0.3 GB. The table holds allocated peaks, but a run needs what
+# PyTorch's allocator reserves (measured 2026-12-25: up to 1.26 x the allocated peak at a 1-frame window, 1.21 x at 24)
+# plus CUDA's own handles, so upstream's margin fell short by up to 0.9 GB, also for the stock weights, and a 16 GB
+# Windows GPU ran out of memory with ck2-2048's 24-frame windows. 1.2 x + 1.0 GB covers every measured run with at
+# least 0.4 GB to spare (tests/test_auto_vram.py).
+_VRAM_MARGIN_SCALE = 1.2
+_VRAM_MARGIN_GB = 1.0
 
 
 def _interp(x: float, points) -> float:
@@ -214,10 +219,12 @@ def apply_auto_vram(cfg: InferenceConfig, shape_hw, num_frames: int) -> None:
     extra_gb = float(cfg.stage2_extra_gb_per_mp) * shape_hw[0] * shape_hw[1] / 1e6
     chunk, stride, low_vram, estimate = select_vram_profile(shape_hw, num_frames, budget_gb, extra_gb)
     cfg.hann_chunk, cfg.hann_stride, cfg.low_vram = chunk, stride, low_vram
+    extra = 0.0 if low_vram else extra_gb  # corridorkey_respill: report what the choice allows for, margin included
+    need = (estimate - extra) * _VRAM_MARGIN_SCALE + _VRAM_MARGIN_GB + extra
     print(f"  Auto VRAM: {budget_gb:.1f} GB available at {shape_hw[1]}x{shape_hw[0]} -> "
           f"hann_chunk={chunk}, hann_stride={stride}, low_vram={low_vram} "
-          f"(estimated peak {estimate:.1f} GB)")
-    if estimate * _VRAM_MARGIN_SCALE + _VRAM_MARGIN_GB > budget_gb:
+          f"(estimated peak {estimate:.1f} GB, {need:.1f} GB with the safety margin)")
+    if need > budget_gb:
         print("  [WARNING] Even a single-frame window may not fit this GPU at this "
               "resolution. Inference may run out of memory.")
 
@@ -833,6 +840,7 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
     checker = make_checker(H_out, W_out)
     checker_t = torch.from_numpy(checker)
     writers = {}
+    run_failed = False  # corridorkey_respill
     suffix = {
         "alpha": "alpha",
         "fg": "fg",
@@ -997,10 +1005,15 @@ def run_inference(model, input_path: str, output_dir: str, cfg: InferenceConfig,
                 reader.close()
                 del baton
         phase("Finishing the output files...")  # corridorkey_respill: the encoders catch up before the files close
+    except BaseException as exc:  # corridorkey_respill: a failed run lets go of its temp files before they are removed
+        run_failed = True
+        from corridorkey_respill.outputs import release_failed_run
+        release_failed_run(exc)
+        raise
     finally:
         try:  # corridorkey_respill: every writer is released, and the temp files removed, even if one writer fails
             from corridorkey_respill.outputs import release_all
-            release_all(writers)
+            release_all(writers, raise_errors=not run_failed)
         finally:
             safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_rvm_feat.f16")
             safe_remove(cfg.temp_dir / f"{raw_clip_name(input_path)}_baton.f16")
