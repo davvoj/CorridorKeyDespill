@@ -46,18 +46,36 @@ def writer_plan(cfg, suffix: dict) -> list[tuple[str, str, str, bool]]:
     return plan
 
 
-def release_all(writers: dict) -> None:
+def release_all(writers: dict, raise_errors: bool = True) -> None:
     """Release every writer even when one fails (ffmpeg exiting with an error, a full disk), so none is left open;
-    then raise the first error."""
+    then raise the first error. After the run itself has failed (raise_errors False) a writer's error is only printed,
+    so it cannot take the place of the run's own error."""
     first = None
     for w in writers.values():
         try:
             w.release()
         except BaseException as e:  # noqa: BLE001 - re-raised below, after the others are released
-            if first is None:
+            if not raise_errors:
+                print(f"[WARNING] Could not finish an output file: {e}", flush=True)
+            elif first is None:
                 first = e
     if first is not None:
         raise first
+
+
+def release_failed_run(exc: BaseException) -> None:
+    """Drop what a failed run's traceback still holds: the memory-mapped temp files and the GPU tensors of every frame
+    the error passed through. Windows cannot delete a file that is still mapped, so without this the temp files stayed
+    behind, and the error from removing them took the place of the run's own error. The freed GPU memory also helps
+    the next clip of a batch. The traceback itself (file names and lines) is kept for the error message."""
+    import gc
+    import traceback
+    seen = set()
+    while exc is not None and id(exc) not in seen:  # the error and those it was raised while handling
+        seen.add(id(exc))
+        traceback.clear_frames(exc.__traceback__)
+        exc = exc.__context__
+    gc.collect()
 
 
 def open_writers(writers: dict, cfg, suffix: dict, output_dir: str, clip_name: str, fps: float, size_wh,

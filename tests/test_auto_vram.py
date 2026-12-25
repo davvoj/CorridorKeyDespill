@@ -30,3 +30,38 @@ def test_refiner_memory_counts_in_normal_mode_only(monkeypatch):
             assert est * RT._VRAM_MARGIN_SCALE + RT._VRAM_MARGIN_GB + extra <= free
     assert choose(monkeypatch, 16.0, 1.2) == (24, True)  # was (8, False) when the refiner shrank every budget
     assert choose(monkeypatch, 8.0, 1.2) == (8, True)    # was a single-frame window
+
+
+# What runs actually held (PyTorch's reserved peak, GiB), measured 2026-12-25 with one window each: stock at its native
+# 1152 x 1920 (the 1080p test clip padded), ck2-2048 at 2048 x 2048, ck2-1024 at 1024 x 1024. The table holds allocated
+# peaks, and these allocated peaks matched it; the allocator reserves more, and CUDA's handles (about 0.4 GB, not in
+# the reserved figure) come on top.
+MEASURED = [  # (model, megapixels, window, low_vram, reserved GiB)
+    ("stock", 1152 * 1920 / 1e6, 8, True, 4.76),
+    ("stock", 1152 * 1920 / 1e6, 24, True, 9.29),
+    ("stock", 1152 * 1920 / 1e6, 8, False, 8.13),
+    ("ck2-2048", 2048 * 2048 / 1e6, 1, True, 3.71),
+    ("ck2-2048", 2048 * 2048 / 1e6, 8, True, 5.84),
+    ("ck2-2048", 2048 * 2048 / 1e6, 24, True, 11.37),
+    ("ck2-2048", 2048 * 2048 / 1e6, 8, False, 14.10),
+    ("ck2-1024", 1024 * 1024 / 1e6, 24, True, 5.17),
+    ("ck2-1024", 1024 * 1024 / 1e6, 48, True, 7.87),
+    ("ck2-1024", 1024 * 1024 / 1e6, 24, False, 8.04),
+    ("ck2-1024", 1024 * 1024 / 1e6, 48, False, 10.88),
+]
+
+
+def test_margin_covers_what_runs_held():
+    """A window is only chosen if the budget holds the estimate with its margin; that must cover the measured runs
+    plus CUDA's own handles. Upstream's margin (1.1 x + 0.3 GB) fell short for 6 of these 11 runs."""
+    for model, mp, window, low, reserved in MEASURED:
+        extra = 0.0 if low or model != "ck2-2048" else 1.2 * mp     # the refiner, normal mode only
+        need = RT.estimate_peak_vram_gb(mp, window, low) * RT._VRAM_MARGIN_SCALE + RT._VRAM_MARGIN_GB + extra
+        assert need >= reserved + 0.4, (model, window, low, need, reserved)
+
+
+def test_16gb_windows_card_gets_8_frame_windows(monkeypatch):
+    """The reported out-of-memory: ck2-2048 at 2048 x 2048 on a 16 GB Windows GPU picked 24-frame low-VRAM windows
+    (they reserve 11.4 GB here, more on Windows). With the margin they need 13.9 GB, so such a budget gets 8."""
+    assert choose(monkeypatch, 13.0, 1.2) == (8, True)
+    assert choose(monkeypatch, 14.0, 1.2) == (24, True)

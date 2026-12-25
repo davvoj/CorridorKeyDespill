@@ -54,13 +54,17 @@ def require_ffmpeg(ffmpeg_bin: str) -> None:
             "Install ffmpeg or pass --ffmpeg_bin.")
 
 
-def safe_remove(path: str | os.PathLike | None) -> None:
+def safe_remove(path: str | os.PathLike | None) -> bool:
     if not path:
-        return
+        return True
     try:
         os.remove(path)
     except FileNotFoundError:
         pass
+    except OSError as e:  # corridorkey_respill: a file still in use (Windows) must not replace the run's own error
+        print(f"[WARNING] Could not remove the temporary file {path} ({e}); you can delete it by hand.", flush=True)
+        return False
+    return True
 
 
 def none_path(path: str | None) -> str | None:
